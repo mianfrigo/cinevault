@@ -1,0 +1,69 @@
+name: Dependabot auto-merge
+
+# Only for pull requests opened by dependabot[bot]:
+#   - when one is approved, turn on auto-merge (squash). GitHub then merges it once the required checks pass.
+#   - when main moves, ask Dependabot to rebase the ones that already have auto-merge on.
+# No checkout and no third-party action: it only calls the GitHub API. Branch protection requires the branch to be
+# up to date, so a PR that is behind never merges until it is rebased.
+#
+# The rebase is requested with a "@dependabot rebase" comment, not `gh pr update-branch`: a push made with the
+# workflow token does not start CI, so the required checks would never run on the updated branch. Dependabot's
+# own push does.
+#
+# Needs "Allow auto-merge" turned on in the repository settings.
+on:
+  pull_request_review:
+    types: [submitted]
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: dependabot-automerge-${{ github.event_name == 'pull_request_review' && github.event.pull_request.number || 'main' }}
+  cancel-in-progress: false
+
+jobs:
+  approved:
+    name: Enable auto-merge
+    if: >-
+      github.event_name == 'pull_request_review'
+      && github.event.review.state == 'approved'
+      && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Enable auto-merge and update the branch if it is behind
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          gh pr merge "$PR" --auto --squash
+          state=$(gh pr view "$PR" --json mergeStateStatus --jq .mergeStateStatus)
+          if [ "$state" = "BEHIND" ]; then
+            gh pr comment "$PR" --body "@dependabot rebase"
+          fi
+
+  main-moved:
+    name: Rebase Dependabot PRs
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      # A push to main leaves every other open PR behind, so there is no need to read the (lazily computed) merge state.
+      - name: Ask Dependabot to rebase the PRs that have auto-merge on
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh pr list --state open --author 'app/dependabot' --json number,autoMergeRequest \
+            --jq '.[] | select(.autoMergeRequest != null) | .number' |
+          while read -r pr; do
+            gh pr comment "$pr" --body "@dependabot rebase"
+          done
